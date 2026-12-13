@@ -13,10 +13,20 @@ admin.initializeApp({
 });
 const db = admin.firestore();
 const FV = admin.firestore.FieldValue;
+process.on('unhandledRejection', (e) => console.error('UNHANDLED', e));
+process.on('uncaughtException', (e) => console.error('UNCAUGHT', e));
 const app = express();
+app.set('trust proxy', 1);
+// make async route errors return JSON instead of crashing the server
+['get', 'post', 'put'].forEach((m) => {
+  const orig = app[m].bind(app);
+  app[m] = (p, ...h) => orig(p, ...h.map((f) => (typeof f === 'function' && f.length < 4
+    ? (req, res, next) => Promise.resolve(f(req, res, next)).catch(next) : f)));
+});
 app.use(cors());
 app.use(express.json());
 
+if (!process.env.JWT_SECRET) console.error('MISSING ENV: JWT_SECRET is not set in Render Environment');
 const ADMINS = (process.env.ADMIN_PHONES || '').split(',').filter(Boolean);
 const sha = (s) => crypto.createHash('sha256').update(s + process.env.JWT_SECRET).digest('hex');
 const ok = (res, data = {}) => res.json({ ok: true, ...data });
@@ -182,6 +192,12 @@ app.get('/stream', (req, res) => {
   res.write('data: hello\n\n');
   const hb = setInterval(() => res.write(':hb\n\n'), 25000);
   req.on('close', () => { clearInterval(hb); subs.forEach((u) => u()); });
+});
+
+app.use((err, req, res, next) => {
+  console.error('ROUTE ERROR', req.path, err);
+  if (res.headersSent) return;
+  res.status(500).json({ ok: false, error: (err && (err.details || err.message)) || 'Server error' });
 });
 
 app.listen(process.env.PORT || 3000, () => console.log('Pay2Go API running'));
