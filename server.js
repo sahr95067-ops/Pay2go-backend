@@ -24,7 +24,7 @@ app.set('trust proxy', 1);
     ? (req, res, next) => Promise.resolve(f(req, res, next)).catch(next) : f)));
 });
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: '1mb' }));
 
 if (!process.env.JWT_SECRET) console.error('MISSING ENV: JWT_SECRET is not set in Render Environment');
 const ADMINS = (process.env.ADMIN_PHONES || '').split(',').filter(Boolean);
@@ -151,6 +151,17 @@ app.post('/provider/callback', async (req, res) => {
 });
 
 /* ---------- admin ---------- */
+app.get('/payment-info', auth, async (req, res) => {
+  const s = await db.doc('config/payment').get();
+  ok(res, { payment: s.exists ? s.data() : {} });
+});
+app.put('/admin/payment', auth, adminOnly, async (req, res) => {
+  const { upi = '', name = '', qr = '' } = req.body || {};
+  if (String(upi).length > 100 || String(name).length > 100) return fail(res, 400, 'Text too long');
+  if (qr && (!/^data:image\/(jpeg|png|webp);base64,/.test(qr) || qr.length > 800000)) return fail(res, 400, 'QR image invalid or too large');
+  await db.doc('config/payment').set({ upi: String(upi).trim(), name: String(name).trim(), qr });
+  ok(res);
+});
 app.get('/admin/stats', auth, adminOnly, async (req, res) => {
   const [u, t, d] = await Promise.all([db.collection('users').get(), db.collection('txns').get(), db.collection('deposits').where('status', '==', 'pending').get()]);
   const rc = t.docs.map((x) => x.data()).filter((x) => x.kind === 'Recharge' && x.status === 'success');
