@@ -32,26 +32,81 @@ const sha = (s) => crypto.createHash('sha256').update(s + process.env.JWT_SECRET
 const ok = (res, data = {}) => res.json({ ok: true, ...data });
 const fail = (res, code, msg) => res.status(code).json({ ok: false, error: msg });
 
-/* ---------- SMS + Recharge provider adapters (edit per provider docs) ---------- */
-async function sendSms(phone, text) {
-  if (!process.env.SMS_API_URL) { console.log('[DEV SMS]', phone, text); return; }
-  // TODO: call your SMS gateway here (URL/body differ per provider)
-  await fetch(process.env.SMS_API_URL, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: process.env.SMS_API_KEY },
-    body: JSON.stringify({ to: phone, message: text }),
-  });
+/* ---------- Provider engine: admin-configured APIs (recharge + SMS) ---------- */
+const dns = require('dns').promises;
+const net = require('net');
+const privIp = (ip) => {
+  if (net.isIPv4(ip)) { const [a, b] = ip.split('.').map(Number); return a === 10 || a === 127 || a === 0 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127); }
+  return net.isIPv6(ip) && (ip === '::1' || /^f[cd]/i.test(ip) || /^fe80/i.test(ip) || ip.startsWith('::ffff:'));
+};
+async function safeUrl(u) {
+  const x = new URL(u);
+  if (x.protocol !== 'https:') throw new Error('Sirf https URL allowed hai');
+  const h = x.hostname;
+  if (h === 'localhost' || h.endsWith('.local') || h.endsWith('.internal')) throw new Error('Private address allowed nahi');
+  const addrs = net.isIP(h) ? [{ address: h }] : await dns.lookup(h, { all: true });
+  if (addrs.some((a) => privIp(a.address))) throw new Error('Private address allowed nahi');
 }
-async function providerRecharge({ operator, number, amount, orderId }) {
-  if (!process.env.RECHARGE_API_URL) return { status: 'success', ref: 'DEV-' + orderId }; // dev mode
-  // TODO: map to your recharge provider's request/response format
-  const r = await fetch(process.env.RECHARGE_API_URL, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: process.env.RECHARGE_API_KEY },
-    body: JSON.stringify({ operator, number, amount, orderId }),
+const fill = (t, v, mode) => String(t || '').replace(/\{\{(\w+)\}\}/g, (_, k) => {
+  const x = v[k] == null ? '' : String(v[k]);
+  return mode === 'url' ? encodeURIComponent(x) : mode === 'json' ? JSON.stringify(x).slice(1, -1) : x.replace(/[\r\n]/g, '');
+});
+function buildReq(p, vars) {
+  const headers = {};
+  String(p.headers || '').split('\n').forEach((l) => { const i = l.indexOf(':'); if (i > 0) headers[l.slice(0, i).trim()] = fill(l.slice(i + 1).trim(), vars, 'raw'); });
+  const url = fill(p.url, vars, 'url');
+  let body;
+  if (p.method === 'POST') {
+    if (p.bodyType === 'form') { body = fill(p.body, vars, 'url'); headers['Content-Type'] = headers['Content-Type'] || 'application/x-www-form-urlencoded'; }
+    else { body = fill(p.body, vars, 'json'); headers['Content-Type'] = headers['Content-Type'] || 'application/json'; }
+  }
+  return { url, method: p.method === 'POST' ? 'POST' : 'GET', headers, body };
+}
+async function callProvider(p, vars) {
+  const r = buildReq(p, vars);
+  await safeUrl(r.url);
+  const ac = new AbortController();
+  const to = setTimeout(() => ac.abort(), 20000);
+  try {
+    const res = await fetch(r.url, { method: r.method, headers: r.headers, body: r.body, signal: ac.signal, redirect: 'manual' });
+    const text = (await res.text()).slice(0, 2000);
+    let json = null; try { json = JSON.parse(text); } catch {}
+    return { httpOk: res.ok, text, json };
+  } finally { clearTimeout(to); }
+}
+const getPath = (o, p) => String(p || '').split('.').filter(Boolean).reduce((a, k) => (a == null ? undefined : a[k]), o);
+const list = (x) => String(x || '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+// Safe rule: only an explicit success/failed value settles an order. Anything unclear stays "pending" for admin review.
+function interpret(p, resp) {
+  const raw = resp.json ? getPath(resp.json, p.successPath) : resp.text.trim();
+  const v = String(raw == null ? '' : raw).toLowerCase();
+  const status = list(p.successValues).includes(v) ? 'success' : list(p.failedValues).includes(v) ? 'failed' : 'pending';
+  return { status, ref: String(getPath(resp.json, p.refPath) || '') };
+}
+const parseCodes = (t) => Object.fromEntries(String(t || '').split('\n').map((l) => l.split('=').map((x) => x.trim())).filter((x) => x[0] && x[1]));
+async function activeProvider(kind) {
+  const st = (await db.doc('config/settings').get()).data() || {};
+  const id = kind === 'sms' ? st.smsProvider : st.rechargeProvider;
+  if (!id) return null;
+  const s = await db.doc('providers/' + id).get();
+  return s.exists ? { id, ...s.data() } : null;
+}
+async function sendSms(phone, text) {
+  const p = await activeProvider('sms');
+  if (!p) { console.log('[DEV SMS]', phone, text); return; }
+  const resp = await callProvider(p, { phone, message: text, apikey: p.apiKey || '' });
+  if (p.successValues && interpret(p, resp).status !== 'success') throw new Error('SMS gateway ne reject kiya');
+}
+async function settleOrder(id, result, ref = '') {
+  const oref = db.doc('txns/' + id);
+  await db.runTransaction(async (t) => {
+    const o = (await t.get(oref)).data();
+    if (!o || !['pending', 'processing'].includes(o.status)) throw new Error('Order pehle hi settle ho chuka hai');
+    const uref = db.doc('users/' + o.phone);
+    if (result === 'success') t.update(uref, { bal: FV.increment(o.profit), sale: FV.increment(o.amt), profit: FV.increment(o.profit) });
+    else t.update(uref, { bal: FV.increment(o.amt) });
+    t.update(oref, { status: result, ref, settledAt: Date.now() });
   });
-  const j = await r.json();
-  return { status: j.status === 'success' ? 'success' : j.status === 'pending' ? 'pending' : 'failed', ref: j.ref || '' };
 }
 
 /* ---------- auth middleware ---------- */
@@ -114,7 +169,7 @@ app.post('/deposit-request', auth, async (req, res) => {
   ok(res);
 });
 
-/* ---------- recharge: wallet debit is atomic, refunded if provider fails ---------- */
+/* ---------- recharge: wallet debit is atomic; provider result settles it ---------- */
 app.post('/recharge', auth, async (req, res) => {
   const { kind, operator, number, amount } = req.body;
   if (!(amount > 0) || !number || !operator) return fail(res, 400, 'Invalid request');
@@ -130,24 +185,25 @@ app.post('/recharge', auth, async (req, res) => {
       if (u.blocked) throw new Error('Account blocked');
       if (u.bal < amount) throw new Error('Insufficient balance');
       t.update(uref, { bal: FV.increment(-amount) });
-      t.set(oref, { phone: req.user.phone, kind: 'Recharge', desc: `${operator} · ${number}`, amt: amount, profit, status: 'processing', t: Date.now() });
+      t.set(oref, { phone: req.user.phone, kind: 'Recharge', type: kind, desc: `${operator} · ${number}`, operator, number, amt: amount, profit, status: 'pending', note: 'Manual processing', t: Date.now() });
     });
   } catch (e) { return fail(res, 400, e.message); }
-  let r;
-  try { r = await providerRecharge({ operator, number, amount, orderId: oref.id }); } catch { r = { status: 'pending', ref: '' }; }
-  if (r.status === 'failed') {
-    await uref.update({ bal: FV.increment(amount) }); // refund
-    await oref.update({ status: 'failed' });
-    return fail(res, 502, 'Recharge failed, amount refunded');
+  // No active recharge API => order stays pending for the admin to complete manually.
+  let status = 'pending', ref = '', note = 'Manual processing';
+  const p = await activeProvider('recharge');
+  if (p) {
+    try {
+      const codes = parseCodes(p.opCodes);
+      const resp = await callProvider(p, { kind, operator, opcode: codes[operator] || operator, number, amount, orderId: oref.id, apikey: p.apiKey || '' });
+      ({ status, ref } = interpret(p, resp));
+      note = 'Provider: ' + p.name + (status === 'pending' ? ' (check karein)' : '');
+    } catch (e) { status = 'pending'; note = 'Provider error: ' + e.message; }
   }
-  if (r.status === 'success') await uref.update({ bal: FV.increment(profit), sale: FV.increment(amount), profit: FV.increment(profit) });
-  await oref.update({ status: r.status, ref: r.ref });
-  ok(res, { orderId: oref.id, status: r.status });
-});
-// Provider callback for pending orders (secure with a secret/IP allow-list)
-app.post('/provider/callback', async (req, res) => {
-  // TODO: verify signature, then settle: success -> credit profit; failed -> refund amount
-  ok(res);
+  if (status === 'success' || status === 'failed') await settleOrder(oref.id, status, ref);
+  else await oref.update({ note });
+  await oref.update({ note });
+  if (status === 'failed') return fail(res, 502, 'Recharge failed, amount refunded');
+  ok(res, { orderId: oref.id, status });
 });
 
 /* ---------- admin ---------- */
@@ -168,7 +224,7 @@ app.get('/admin/stats', auth, adminOnly, async (req, res) => {
   ok(res, { users: u.size, sale: rc.reduce((s, x) => s + x.amt, 0), profit: rc.reduce((s, x) => s + x.profit, 0), pendingDeposits: d.size });
 });
 app.get('/admin/users', auth, adminOnly, async (req, res) => ok(res, { items: (await db.collection('users').limit(500).get()).docs.map((d) => d.data()) }));
-app.get('/admin/orders', auth, adminOnly, async (req, res) => ok(res, { items: (await db.collection('txns').orderBy('t', 'desc').limit(200).get()).docs.map((d) => d.data()) }));
+app.get('/admin/orders', auth, adminOnly, async (req, res) => ok(res, { items: (await db.collection('txns').orderBy('t', 'desc').limit(300).get()).docs.map((d) => ({ id: d.id, ...d.data() })) }));
 app.get('/admin/deposits', auth, adminOnly, async (req, res) => ok(res, { items: (await db.collection('deposits').orderBy('t', 'desc').limit(200).get()).docs.map((d) => ({ id: d.id, ...d.data() })) }));
 app.post('/admin/deposits/:id/:action', auth, adminOnly, async (req, res) => {
   const ref = db.doc('deposits/' + req.params.id);
@@ -188,6 +244,85 @@ app.post('/admin/deposits/:id/:action', auth, adminOnly, async (req, res) => {
 app.post('/admin/users/:phone/block', auth, adminOnly, async (req, res) => { await db.doc('users/' + req.params.phone).update({ blocked: !!req.body.blocked }); ok(res); });
 app.post('/admin/users/:phone/adjust', auth, adminOnly, async (req, res) => { await db.doc('users/' + req.params.phone).update({ bal: FV.increment(+req.body.amount || 0) }); ok(res); });
 app.put('/admin/margins', auth, adminOnly, async (req, res) => { await db.doc('config/margins').set(req.body); ok(res); });
+
+/* ---------- notice ---------- */
+app.get('/notice', auth, async (req, res) => { const s = await db.doc('config/notice').get(); ok(res, { notice: s.exists ? s.data() : {} }); });
+app.put('/admin/notice', auth, adminOnly, async (req, res) => {
+  const { text = '', on = false } = req.body || {};
+  if (String(text).length > 500) return fail(res, 400, 'Notice bahut lamba hai');
+  await db.doc('config/notice').set({ text: String(text), on: !!on, t: Date.now() });
+  ok(res);
+});
+/* ---------- user detail ---------- */
+app.get('/admin/users/:phone/history', auth, adminOnly, async (req, res) => {
+  const ph = req.params.phone;
+  const [u, t, d] = await Promise.all([db.doc('users/' + ph).get(), db.collection('txns').where('phone', '==', ph).limit(200).get(), db.collection('deposits').where('phone', '==', ph).limit(100).get()]);
+  const srt = (x) => x.docs.map((q) => ({ id: q.id, ...q.data() })).sort((a, b) => b.t - a.t);
+  ok(res, { user: u.data() || {}, txns: srt(t), deposits: srt(d) });
+});
+/* ---------- manual order settle ---------- */
+app.post('/admin/orders/:id/:action', auth, adminOnly, async (req, res) => {
+  const r = req.params.action === 'success' ? 'success' : req.params.action === 'fail' ? 'failed' : null;
+  if (!r) return fail(res, 400, 'Invalid action');
+  try { await settleOrder(req.params.id, r, String((req.body || {}).ref || 'manual')); ok(res); } catch (e) { fail(res, 400, e.message); }
+});
+/* ---------- API providers: add / replace / remove ---------- */
+const FIELDS = ['type', 'name', 'method', 'url', 'headers', 'bodyType', 'body', 'opCodes', 'successPath', 'successValues', 'failedValues', 'refPath'];
+const pub = (id, d, st) => { const { apiKey, ...r } = d; return { id, ...r, hasKey: !!apiKey, keyTail: apiKey ? apiKey.slice(-4) : '', active: st.rechargeProvider === id || st.smsProvider === id }; };
+app.get('/admin/providers', auth, adminOnly, async (req, res) => {
+  const st = (await db.doc('config/settings').get()).data() || {};
+  const q = await db.collection('providers').get();
+  ok(res, { items: q.docs.map((d) => pub(d.id, d.data(), st)) });
+});
+app.post('/admin/providers', auth, adminOnly, async (req, res) => {
+  const b = req.body || {};
+  const d = {};
+  FIELDS.forEach((k) => { d[k] = String(b[k] == null ? '' : b[k]).slice(0, 3000); });
+  if (!['recharge', 'sms'].includes(d.type)) return fail(res, 400, 'Type recharge ya sms hona chahiye');
+  if (!d.name) return fail(res, 400, 'Naam daalein');
+  try { await safeUrl(d.url.replace(/\{\{\w+\}\}/g, 'x')); } catch (e) { return fail(res, 400, e.message); }
+  const ref = b.id ? db.doc('providers/' + b.id) : db.collection('providers').doc();
+  const old = b.id ? (await ref.get()).data() || {} : {};
+  d.apiKey = b.apiKey ? String(b.apiKey).slice(0, 500) : old.apiKey || '';
+  d.t = Date.now();
+  await ref.set(d);
+  ok(res, { id: ref.id });
+});
+app.delete('/admin/providers/:id', auth, adminOnly, async (req, res) => {
+  await db.doc('providers/' + req.params.id).delete();
+  const st = (await db.doc('config/settings').get()).data() || {};
+  const up = {};
+  if (st.rechargeProvider === req.params.id) up.rechargeProvider = null;
+  if (st.smsProvider === req.params.id) up.smsProvider = null;
+  if (Object.keys(up).length) await db.doc('config/settings').set(up, { merge: true });
+  ok(res);
+});
+app.post('/admin/providers/:id/activate', auth, adminOnly, async (req, res) => {
+  const s = await db.doc('providers/' + req.params.id).get();
+  if (!s.exists) return fail(res, 404, 'Provider nahi mila');
+  const key = s.data().type === 'sms' ? 'smsProvider' : 'rechargeProvider';
+  await db.doc('config/settings').set({ [key]: req.body && req.body.active === false ? null : req.params.id }, { merge: true });
+  ok(res);
+});
+app.post('/admin/providers/:id/preview', auth, adminOnly, async (req, res) => {
+  const s = await db.doc('providers/' + req.params.id).get();
+  if (!s.exists) return fail(res, 404, 'Provider nahi mila');
+  const p = s.data();
+  const codes = parseCodes(p.opCodes);
+  const vars = { kind: 'Mobile', operator: 'Jio', opcode: codes.Jio || 'Jio', number: '9999999999', amount: '10', orderId: 'TEST123', phone: '9999999999', message: 'Test message', apikey: p.apiKey || '' };
+  const r = buildReq(p, vars);
+  const mask = (x) => (p.apiKey ? String(x == null ? '' : x).split(p.apiKey).join('****') : String(x == null ? '' : x));
+  ok(res, { method: r.method, url: mask(r.url), headers: Object.fromEntries(Object.entries(r.headers).map(([k, v]) => [k, mask(v)])), body: mask(r.body) });
+});
+app.post('/admin/providers/:id/test-sms', auth, adminOnly, async (req, res) => {
+  const s = await db.doc('providers/' + req.params.id).get();
+  if (!s.exists || s.data().type !== 'sms') return fail(res, 400, 'SMS provider chunein');
+  const p = s.data();
+  const phone = String((req.body || {}).phone || '');
+  if (!/^[6-9]\d{9}$/.test(phone)) return fail(res, 400, 'Sahi number daalein');
+  const resp = await callProvider(p, { phone, message: 'Pay2Go test message', apikey: p.apiKey || '' });
+  ok(res, { status: interpret(p, resp).status, httpOk: resp.httpOk, response: resp.text.slice(0, 300) });
+});
 
 /* ---------- realtime: Server-Sent Events (pushes "change" when data changes) ---------- */
 app.get('/stream', (req, res) => {
