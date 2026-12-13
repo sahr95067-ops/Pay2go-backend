@@ -101,8 +101,9 @@ app.get('/margins', auth, async (req, res) => {
   ok(res, { margins: s.exists ? s.data() : {} });
 });
 app.get('/history', auth, async (req, res) => {
-  const q = await db.collection('txns').where('phone', '==', req.user.phone).orderBy('t', 'desc').limit(100).get();
-  ok(res, { items: q.docs.map((d) => ({ id: d.id, ...d.data() })) });
+  const q = await db.collection('txns').where('phone', '==', req.user.phone).limit(200).get();
+  const items = q.docs.map((d) => ({ id: d.id, ...d.data() })).sort((a, b) => b.t - a.t);
+  ok(res, { items });
 });
 app.post('/deposit-request', auth, async (req, res) => {
   const { amount, utr } = req.body;
