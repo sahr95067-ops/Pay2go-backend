@@ -105,6 +105,7 @@ async function settleOrder(id, result, ref = '') {
     const uref = db.doc('users/' + o.phone);
     if (result === 'success') t.update(uref, { bal: FV.increment(o.profit), sale: FV.increment(o.amt), profit: FV.increment(o.profit) });
     else t.update(uref, { bal: FV.increment(o.amt) });
+    if (result === 'success' && o.dist && o.distComm > 0) t.update(db.doc('users/' + o.dist), { bal: FV.increment(o.distComm), commEarned: FV.increment(o.distComm) });
     t.update(oref, { status: result, ref, settledAt: Date.now() });
   });
 }
@@ -143,13 +144,15 @@ app.post('/auth/verify-otp', otpLimit, async (req, res) => {
   if (!(await uref.get()).exists)
     await uref.set({ phone, name: name || 'User ' + phone.slice(-4), bal: 0, sale: 0, profit: 0, blocked: false, created: Date.now() });
   const token = jwt.sign({ phone }, process.env.JWT_SECRET, { expiresIn: '30d' });
-  ok(res, { token, isAdmin: ADMINS.includes(phone) });
+  const dd = await db.doc('distributors/' + phone).get();
+  ok(res, { token, isAdmin: ADMINS.includes(phone), isDist: dd.exists && !!dd.data().active });
 });
 
 /* ---------- user ---------- */
 app.get('/me', auth, async (req, res) => {
   const u = (await db.doc('users/' + req.user.phone).get()).data();
-  ok(res, { user: u });
+  const dd = await db.doc('distributors/' + req.user.phone).get();
+  ok(res, { user: u, isAdmin: ADMINS.includes(req.user.phone), isDist: dd.exists && !!dd.data().active });
 });
 app.get('/margins', auth, async (req, res) => {
   const s = await db.doc('config/margins').get();
@@ -184,8 +187,10 @@ app.post('/recharge', auth, async (req, res) => {
       const u = (await t.get(uref)).data();
       if (u.blocked) throw new Error('Account blocked');
       if (u.bal < amount) throw new Error('Insufficient balance');
+      let dp = null, dc = 0;
+      if (u.distributor) { const dd = (await t.get(db.doc('distributors/' + u.distributor))).data(); if (dd && dd.active) { dp = u.distributor; dc = +((amount * (+dd.commission || 0)) / 100).toFixed(2); } }
       t.update(uref, { bal: FV.increment(-amount) });
-      t.set(oref, { phone: req.user.phone, kind: 'Recharge', type: kind, desc: `${operator} · ${number}`, operator, number, amt: amount, profit, status: 'pending', note: 'Manual processing', t: Date.now() });
+      t.set(oref, { phone: req.user.phone, kind: 'Recharge', type: kind, desc: `${operator} · ${number}`, operator, number, amt: amount, profit, status: 'pending', note: 'Manual processing', dist: dp, distComm: dc, t: Date.now() });
     });
   } catch (e) { return fail(res, 400, e.message); }
   // No active recharge API => order stays pending for the admin to complete manually.
@@ -324,8 +329,93 @@ app.post('/admin/providers/:id/test-sms', auth, adminOnly, async (req, res) => {
   ok(res, { status: interpret(p, resp).status, httpOk: resp.httpOk, response: resp.text.slice(0, 300) });
 });
 
+/* ---------- distributors ---------- */
+const distOnly = async (req, res, next) => {
+  const s = await db.doc('distributors/' + req.user.phone).get();
+  if (!s.exists || !s.data().active) return fail(res, 403, 'Sirf distributor');
+  req.dist = s.data();
+  next();
+};
+const byT = (q) => q.docs.map((d) => ({ id: d.id, ...d.data() })).sort((a, b) => b.t - a.t);
+app.get('/dist/overview', auth, distOnly, async (req, res) => {
+  const me = req.user.phone;
+  const [r, o, u] = await Promise.all([db.collection('users').where('distributor', '==', me).get(), db.collection('txns').where('dist', '==', me).get(), db.doc('users/' + me).get()]);
+  const ords = o.docs.map((d) => d.data());
+  const me2 = u.data() || {};
+  ok(res, { name: req.dist.name, commission: req.dist.commission || 0, retailers: r.size, orders: ords.length, pending: ords.filter((x) => ['pending', 'processing'].includes(x.status)).length, sale: ords.filter((x) => x.status === 'success').reduce((a, x) => a + x.amt, 0), comm: me2.commEarned || 0, bal: me2.bal || 0 });
+});
+app.get('/dist/retailers', auth, distOnly, async (req, res) => {
+  const q = await db.collection('users').where('distributor', '==', req.user.phone).limit(500).get();
+  ok(res, { items: q.docs.map((d) => d.data()) });
+});
+app.post('/dist/retailers', auth, distOnly, async (req, res) => {
+  const { phone, name } = req.body || {};
+  if (!/^[6-9]\d{9}$/.test(phone || '')) return fail(res, 400, 'Sahi 10 digit number daalein');
+  if (phone === req.user.phone) return fail(res, 400, 'Apna number nahi jod sakte');
+  const ref = db.doc('users/' + phone);
+  const s = await ref.get();
+  if (s.exists) return s.data().distributor === req.user.phone ? ok(res) : fail(res, 400, 'Ye number pehle se registered hai');
+  await ref.set({ phone, name: String(name || '').slice(0, 60) || 'User ' + phone.slice(-4), bal: 0, sale: 0, profit: 0, blocked: false, distributor: req.user.phone, created: Date.now() });
+  ok(res);
+});
+async function ownRetailer(me, phone) { const s = await db.doc('users/' + phone).get(); return s.exists && s.data().distributor === me ? s.data() : null; }
+app.post('/dist/retailers/:phone/transfer', auth, distOnly, async (req, res) => {
+  const amt = +((req.body || {}).amount);
+  if (!(amt > 0) || amt > 1000000) return fail(res, 400, 'Sahi amount daalein');
+  const me = req.user.phone, rp = req.params.phone;
+  try {
+    await db.runTransaction(async (t) => {
+      const [d, r] = await Promise.all([t.get(db.doc('users/' + me)), t.get(db.doc('users/' + rp))]);
+      if (!r.exists || r.data().distributor !== me) throw new Error('Ye aapka retailer nahi hai');
+      if (r.data().blocked || d.data().blocked) throw new Error('Account blocked hai');
+      if ((d.data().bal || 0) < amt) throw new Error('Aapke wallet mein balance kam hai');
+      const now = Date.now();
+      t.update(db.doc('users/' + me), { bal: FV.increment(-amt) });
+      t.update(db.doc('users/' + rp), { bal: FV.increment(amt) });
+      t.set(db.collection('txns').doc(), { phone: rp, kind: 'Deposit', desc: 'Distributor transfer · ' + me, amt, profit: 0, status: 'success', t: now });
+      t.set(db.collection('txns').doc(), { phone: me, kind: 'Transfer', desc: 'Transfer to ' + rp, amt, profit: 0, status: 'success', t: now });
+    });
+    ok(res);
+  } catch (e) { fail(res, 400, e.message); }
+});
+app.post('/dist/retailers/:phone/block', auth, distOnly, async (req, res) => {
+  if (!(await ownRetailer(req.user.phone, req.params.phone))) return fail(res, 403, 'Ye aapka retailer nahi hai');
+  await db.doc('users/' + req.params.phone).update({ blocked: !!(req.body || {}).blocked });
+  ok(res);
+});
+app.get('/dist/orders', auth, distOnly, async (req, res) => {
+  const q = await db.collection('txns').where('dist', '==', req.user.phone).limit(300).get();
+  ok(res, { items: byT(q) });
+});
+app.get('/dist/retailers/:phone/history', auth, distOnly, async (req, res) => {
+  const u = await ownRetailer(req.user.phone, req.params.phone);
+  if (!u) return fail(res, 403, 'Ye aapka retailer nahi hai');
+  const q = await db.collection('txns').where('phone', '==', req.params.phone).limit(200).get();
+  ok(res, { user: u, txns: byT(q) });
+});
+/* admin: manage distributors */
+app.get('/admin/distributors', auth, adminOnly, async (req, res) => {
+  const [d, u] = await Promise.all([db.collection('distributors').get(), db.collection('users').limit(3000).get()]);
+  const cnt = {}, bal = {};
+  u.docs.forEach((x) => { const v = x.data(); bal[x.id] = v.bal || 0; if (v.distributor) cnt[v.distributor] = (cnt[v.distributor] || 0) + 1; });
+  ok(res, { items: d.docs.map((x) => ({ ...x.data(), retailers: cnt[x.id] || 0, bal: bal[x.id] || 0 })) });
+});
+app.post('/admin/distributors', auth, adminOnly, async (req, res) => {
+  const { phone, name, commission = 0, active = true } = req.body || {};
+  if (!/^[6-9]\d{9}$/.test(phone || '')) return fail(res, 400, 'Sahi 10 digit number daalein');
+  const c = +commission;
+  if (!(c >= 0 && c <= 20)) return fail(res, 400, 'Commission 0 se 20 % ke beech rakhein');
+  const uref = db.doc('users/' + phone);
+  const us = await uref.get();
+  if (us.exists && us.data().distributor) return fail(res, 400, 'Ye number kisi distributor ka retailer hai');
+  if (!us.exists) await uref.set({ phone, name: String(name || '').slice(0, 60) || 'Distributor ' + phone.slice(-4), bal: 0, sale: 0, profit: 0, blocked: false, created: Date.now() });
+  await db.doc('distributors/' + phone).set({ phone, name: String(name || '').slice(0, 60), commission: c, active: !!active, t: Date.now() });
+  ok(res);
+});
+app.delete('/admin/distributors/:phone', auth, adminOnly, async (req, res) => { await db.doc('distributors/' + req.params.phone).delete(); ok(res); });
+
 /* ---------- realtime: Server-Sent Events (pushes "change" when data changes) ---------- */
-app.get('/stream', (req, res) => {
+app.get('/stream', async (req, res) => {
   let user;
   try { user = jwt.verify(req.query.token || '', process.env.JWT_SECRET); } catch { return res.status(401).end(); }
   res.set({ 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
@@ -336,6 +426,8 @@ app.get('/stream', (req, res) => {
   watch(db.collection('txns').where('phone', '==', user.phone));
   watch(db.doc('config/margins'));
   if (ADMINS.includes(user.phone)) { watch(db.collection('users')); watch(db.collection('deposits')); watch(db.collection('txns')); }
+  const sd = await db.doc('distributors/' + user.phone).get();
+  if (sd.exists && sd.data().active) { watch(db.collection('users').where('distributor', '==', user.phone)); watch(db.collection('txns').where('dist', '==', user.phone)); }
   res.write('data: hello\n\n');
   const hb = setInterval(() => res.write(':hb\n\n'), 25000);
   req.on('close', () => { clearInterval(hb); subs.forEach((u) => u()); });
