@@ -62,14 +62,14 @@ function buildReq(p, vars) {
   }
   return { url, method: p.method === 'POST' ? 'POST' : 'GET', headers, body };
 }
-async function callProvider(p, vars) {
+async function callProvider(p, vars, max = 2000) {
   const r = buildReq(p, vars);
   await safeUrl(r.url);
   const ac = new AbortController();
   const to = setTimeout(() => ac.abort(), 20000);
   try {
     const res = await fetch(r.url, { method: r.method, headers: r.headers, body: r.body, signal: ac.signal, redirect: 'manual' });
-    const text = (await res.text()).slice(0, 2000);
+    const text = (await res.text()).slice(0, max);
     let json = null; try { json = JSON.parse(text); } catch {}
     return { httpOk: res.ok, text, json };
   } finally { clearTimeout(to); }
@@ -86,7 +86,7 @@ function interpret(p, resp) {
 const parseCodes = (t) => Object.fromEntries(String(t || '').split('\n').map((l) => l.split('=').map((x) => x.trim())).filter((x) => x[0] && x[1]));
 async function activeProvider(kind) {
   const st = (await db.doc('config/settings').get()).data() || {};
-  const id = kind === 'sms' ? st.smsProvider : st.rechargeProvider;
+  const id = st[{ sms: 'smsProvider', recharge: 'rechargeProvider', lookup: 'lookupProvider', plans: 'plansProvider' }[kind]];
   if (!id) return null;
   const s = await db.doc('providers/' + id).get();
   return s.exists ? { id, ...s.data() } : null;
@@ -128,7 +128,7 @@ app.post('/auth/send-otp', otpLimit, async (req, res) => {
   if (!/^[6-9]\d{9}$/.test(phone || '')) return fail(res, 400, 'Invalid number');
   const code = String(crypto.randomInt(100000, 1000000));
   await db.doc('otps/' + phone).set({ hash: sha(code), exp: Date.now() + 5 * 60 * 1000, tries: 0 });
-  await sendSms(phone, `Your Pay2Go OTP is ${code}. Valid for 5 minutes.`);
+  await sendSms(phone, `Your RechFast OTP is ${code}. Valid for 5 minutes.`);
   ok(res);
 });
 app.post('/auth/verify-otp', otpLimit, async (req, res) => {
@@ -272,8 +272,8 @@ app.post('/admin/orders/:id/:action', auth, adminOnly, async (req, res) => {
   try { await settleOrder(req.params.id, r, String((req.body || {}).ref || 'manual')); ok(res); } catch (e) { fail(res, 400, e.message); }
 });
 /* ---------- API providers: add / replace / remove ---------- */
-const FIELDS = ['type', 'name', 'method', 'url', 'headers', 'bodyType', 'body', 'opCodes', 'successPath', 'successValues', 'failedValues', 'refPath'];
-const pub = (id, d, st) => { const { apiKey, ...r } = d; return { id, ...r, hasKey: !!apiKey, keyTail: apiKey ? apiKey.slice(-4) : '', active: st.rechargeProvider === id || st.smsProvider === id }; };
+const FIELDS = ['type', 'name', 'method', 'url', 'headers', 'bodyType', 'body', 'opCodes', 'successPath', 'successValues', 'failedValues', 'refPath', 'opMap', 'opPath', 'circlePath', 'listPath', 'amountKey', 'validityKey', 'dataKey', 'descKey', 'catKey'];
+const pub = (id, d, st) => { const { apiKey, ...r } = d; return { id, ...r, hasKey: !!apiKey, keyTail: apiKey ? apiKey.slice(-4) : '', active: [st.rechargeProvider, st.smsProvider, st.lookupProvider, st.plansProvider].includes(id) }; };
 app.get('/admin/providers', auth, adminOnly, async (req, res) => {
   const st = (await db.doc('config/settings').get()).data() || {};
   const q = await db.collection('providers').get();
@@ -283,7 +283,7 @@ app.post('/admin/providers', auth, adminOnly, async (req, res) => {
   const b = req.body || {};
   const d = {};
   FIELDS.forEach((k) => { d[k] = String(b[k] == null ? '' : b[k]).slice(0, 3000); });
-  if (!['recharge', 'sms'].includes(d.type)) return fail(res, 400, 'Type recharge ya sms hona chahiye');
+  if (!['recharge', 'sms', 'lookup', 'plans'].includes(d.type)) return fail(res, 400, 'Type recharge, sms, lookup ya plans hona chahiye');
   if (!d.name) return fail(res, 400, 'Naam daalein');
   try { await safeUrl(d.url.replace(/\{\{\w+\}\}/g, 'x')); } catch (e) { return fail(res, 400, e.message); }
   const ref = b.id ? db.doc('providers/' + b.id) : db.collection('providers').doc();
@@ -299,13 +299,15 @@ app.delete('/admin/providers/:id', auth, adminOnly, async (req, res) => {
   const up = {};
   if (st.rechargeProvider === req.params.id) up.rechargeProvider = null;
   if (st.smsProvider === req.params.id) up.smsProvider = null;
+  if (st.lookupProvider === req.params.id) up.lookupProvider = null;
+  if (st.plansProvider === req.params.id) up.plansProvider = null;
   if (Object.keys(up).length) await db.doc('config/settings').set(up, { merge: true });
   ok(res);
 });
 app.post('/admin/providers/:id/activate', auth, adminOnly, async (req, res) => {
   const s = await db.doc('providers/' + req.params.id).get();
   if (!s.exists) return fail(res, 404, 'Provider nahi mila');
-  const key = s.data().type === 'sms' ? 'smsProvider' : 'rechargeProvider';
+  const key = s.data().type + 'Provider';
   await db.doc('config/settings').set({ [key]: req.body && req.body.active === false ? null : req.params.id }, { merge: true });
   ok(res);
 });
@@ -314,7 +316,7 @@ app.post('/admin/providers/:id/preview', auth, adminOnly, async (req, res) => {
   if (!s.exists) return fail(res, 404, 'Provider nahi mila');
   const p = s.data();
   const codes = parseCodes(p.opCodes);
-  const vars = { kind: 'Mobile', operator: 'Jio', opcode: codes.Jio || 'Jio', number: '9999999999', amount: '10', orderId: 'TEST123', phone: '9999999999', message: 'Test message', apikey: p.apiKey || '' };
+  const vars = { kind: 'Mobile', operator: 'Jio', opcode: codes.Jio || 'Jio', number: '9999999999', amount: '10', orderId: 'TEST123', phone: '9999999999', message: 'Test message', circle: 'Delhi', apikey: p.apiKey || '' };
   const r = buildReq(p, vars);
   const mask = (x) => (p.apiKey ? String(x == null ? '' : x).split(p.apiKey).join('****') : String(x == null ? '' : x));
   ok(res, { method: r.method, url: mask(r.url), headers: Object.fromEntries(Object.entries(r.headers).map(([k, v]) => [k, mask(v)])), body: mask(r.body) });
@@ -325,7 +327,7 @@ app.post('/admin/providers/:id/test-sms', auth, adminOnly, async (req, res) => {
   const p = s.data();
   const phone = String((req.body || {}).phone || '');
   if (!/^[6-9]\d{9}$/.test(phone)) return fail(res, 400, 'Sahi number daalein');
-  const resp = await callProvider(p, { phone, message: 'Pay2Go test message', apikey: p.apiKey || '' });
+  const resp = await callProvider(p, { phone, message: 'RechFast test message', apikey: p.apiKey || '' });
   ok(res, { status: interpret(p, resp).status, httpOk: resp.httpOk, response: resp.text.slice(0, 300) });
 });
 
@@ -413,6 +415,96 @@ app.post('/admin/distributors', auth, adminOnly, async (req, res) => {
   ok(res);
 });
 app.delete('/admin/distributors/:phone', auth, adminOnly, async (req, res) => { await db.doc('distributors/' + req.params.phone).delete(); ok(res); });
+
+/* ---------- plans ---------- */
+app.get('/plans', auth, async (req, res) => { const s = await db.doc('config/plans').get(); ok(res, { items: s.exists ? s.data().items || {} : {}, lookup: !!(await activeProvider('lookup')) }); });
+app.put('/admin/plans', auth, adminOnly, async (req, res) => {
+  const items = (req.body || {}).items;
+  if (!items || typeof items !== 'object') return fail(res, 400, 'Invalid plans');
+  const out = {};
+  for (const [op, arr] of Object.entries(items)) {
+    if (!Array.isArray(arr)) continue;
+    out[String(op).slice(0, 40)] = arr.slice(0, 300).map((p) => ({ amount: +p.amount, validity: String(p.validity || '').slice(0, 40), data: String(p.data || '').slice(0, 40), cat: String(p.cat || 'Plans').slice(0, 30), desc: String(p.desc || '').slice(0, 200) })).filter((p) => p.amount > 0 && p.amount <= 100000);
+  }
+  await db.doc('config/plans').set({ items: out, t: Date.now() });
+  ok(res);
+});
+
+/* ---------- number -> operator -> plans (admin-controlled APIs) ---------- */
+const str200 = (x) => (x == null ? '' : String(x).slice(0, 200));
+async function runLookup(p, number, ops) {
+  const resp = await callProvider(p, { number, apikey: p.apiKey || '' });
+  if (!resp.json) throw new Error('Lookup API ka jawab JSON nahi tha: ' + resp.text.slice(0, 150));
+  const raw = String(getPath(resp.json, p.opPath) || '').trim();
+  const circle = String(getPath(resp.json, p.circlePath) || '').trim();
+  const map = Object.fromEntries(Object.entries(parseCodes(p.opMap)).map(([k, v]) => [k.toLowerCase(), v]));
+  const cand = map[raw.toLowerCase()] || raw;
+  const operator = ops.find((o) => o.toLowerCase() === String(cand).toLowerCase());
+  if (!operator) throw new Error('Operator match nahi hua: "' + raw + '" (opMap mein add karein)');
+  return { operator, circle };
+}
+function normPlans(p, json) {
+  const src = getPath(json, p.listPath);
+  const out = [];
+  const push = (it, cat) => {
+    if (!it || typeof it !== 'object') return;
+    const amount = +String(getPath(it, p.amountKey || 'amount')).replace(/[^\d.]/g, '');
+    if (!(amount > 0 && amount <= 100000)) return;
+    out.push({ amount, validity: str200(getPath(it, p.validityKey || 'validity')), data: str200(getPath(it, p.dataKey || 'data')), desc: str200(getPath(it, p.descKey || 'desc')), cat: cat || str200(getPath(it, p.catKey || 'cat')) || 'Plans' });
+  };
+  if (Array.isArray(src)) src.forEach((it) => push(it));
+  else if (src && typeof src === 'object') Object.entries(src).forEach(([k, arr]) => { if (Array.isArray(arr)) arr.forEach((it) => push(it, k)); });
+  return out.slice(0, 400);
+}
+async function runPlans(p, operator, circle, number) {
+  const codes = parseCodes(p.opCodes);
+  const resp = await callProvider(p, { operator, opcode: codes[operator] || operator, circle, number, apikey: p.apiKey || '' }, 400000);
+  if (!resp.json) throw new Error('Plans API ka jawab JSON nahi tha: ' + resp.text.slice(0, 150));
+  const plans = normPlans(p, resp.json);
+  if (!plans.length) throw new Error('Plans nahi mile, list path aur keys check karein. Jawab: ' + resp.text.slice(0, 200));
+  return plans;
+}
+const planCache = new Map();
+const planLimit = rateLimit({ windowMs: 60 * 1000, max: 30 });
+app.post('/plan-lookup', auth, planLimit, async (req, res) => {
+  const number = String((req.body || {}).number || '');
+  if (!/^[6-9]\d{9}$/.test(number)) return fail(res, 400, 'Sahi 10 digit number daalein');
+  const ops = Object.keys(((await db.doc('config/margins').get()).data() || {}).OPS || {});
+  let operator = String((req.body || {}).operator || '');
+  let circle = '', lookedUp = false;
+  const lp = await activeProvider('lookup');
+  if (lp && !operator) {
+    try { ({ operator, circle } = await runLookup(lp, number, ops)); lookedUp = true; } catch (e) { console.error('lookup failed:', e.message); operator = ''; }
+  }
+  if (!operator || !ops.includes(operator)) return fail(res, 400, 'Operator pata nahi chala, operator chunein');
+  let plans = null, source = 'manual';
+  const pp = await activeProvider('plans');
+  if (pp) {
+    const key = pp.id + '|' + operator + '|' + circle;
+    const c = planCache.get(key);
+    if (c && Date.now() - c.t < 10 * 60 * 1000) plans = c.plans;
+    else {
+      try { plans = await runPlans(pp, operator, circle, number); if (planCache.size > 500) planCache.clear(); planCache.set(key, { t: Date.now(), plans }); } catch (e) { console.error('plans failed:', e.message); }
+    }
+    if (plans && plans.length) source = 'api'; else plans = null;
+  }
+  if (!plans) { const s = await db.doc('config/plans').get(); plans = ((s.exists ? s.data().items : {}) || {})[operator] || []; }
+  ok(res, { operator, circle, plans, source, lookedUp });
+});
+app.post('/admin/providers/:id/test', auth, adminOnly, async (req, res) => {
+  const s = await db.doc('providers/' + req.params.id).get();
+  if (!s.exists) return fail(res, 404, 'Provider nahi mila');
+  const p = s.data();
+  const number = String((req.body || {}).number || '');
+  if (!/^[6-9]\d{9}$/.test(number)) return fail(res, 400, 'Sahi number daalein');
+  const ops = Object.keys(((await db.doc('config/margins').get()).data() || {}).OPS || {});
+  if (p.type === 'lookup') return ok(res, { type: 'lookup', ...(await runLookup(p, number, ops)) });
+  if (p.type === 'plans') {
+    const plans = await runPlans(p, String((req.body || {}).operator || ops[0] || ''), String((req.body || {}).circle || ''), number);
+    return ok(res, { type: 'plans', count: plans.length, sample: plans.slice(0, 5) });
+  }
+  fail(res, 400, 'Sirf lookup ya plans API test hoti hai');
+});
 
 /* ---------- realtime: Server-Sent Events (pushes "change" when data changes) ---------- */
 app.get('/stream', async (req, res) => {
