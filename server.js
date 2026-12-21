@@ -86,7 +86,7 @@ function interpret(p, resp) {
 const parseCodes = (t) => Object.fromEntries(String(t || '').split('\n').map((l) => l.split('=').map((x) => x.trim())).filter((x) => x[0] && x[1]));
 async function activeProvider(kind) {
   const st = (await db.doc('config/settings').get()).data() || {};
-  const id = st[{ sms: 'smsProvider', recharge: 'rechargeProvider', lookup: 'lookupProvider', plans: 'plansProvider' }[kind]];
+  const id = st[{ sms: 'smsProvider', recharge: 'rechargeProvider', lookup: 'lookupProvider', plans: 'plansProvider', billfetch: 'billfetchProvider' }[kind]];
   if (!id) return null;
   const s = await db.doc('providers/' + id).get();
   return s.exists ? { id, ...s.data() } : null;
@@ -178,7 +178,15 @@ app.post('/recharge', auth, async (req, res) => {
   const { kind, operator, number, amount } = req.body;
   if (!(amount > 0) || !number || !operator) return fail(res, 400, 'Invalid request');
   const m = (await db.doc('config/margins').get()).data() || {};
-  const rate = kind === 'DTH' ? (m.DTH || {})[operator] : ((m.OPS || {})[operator] || [])[0];
+  if (String(number).length > 40) return fail(res, 400, 'Number bahut lamba hai');
+  let rate;
+  if (kind === 'DTH') rate = (m.DTH || {})[operator];
+  else if (kind === 'Mobile') rate = ((m.OPS || {})[operator] || [])[0];
+  else {
+    const svc = (await getServices()).find((x) => x.key === kind && x.on);
+    const b = svc && svc.billers.find((x) => x.name === operator);
+    rate = b ? +b.margin || 0 : undefined;
+  }
   if (rate === undefined) return fail(res, 400, 'Operator not supported');
   const profit = +((amount * rate) / 100).toFixed(2);
   const uref = db.doc('users/' + req.user.phone);
@@ -273,8 +281,8 @@ app.post('/admin/orders/:id/:action', auth, adminOnly, async (req, res) => {
   try { await settleOrder(req.params.id, r, String((req.body || {}).ref || 'manual')); ok(res); } catch (e) { fail(res, 400, e.message); }
 });
 /* ---------- API providers: add / replace / remove ---------- */
-const FIELDS = ['type', 'name', 'method', 'url', 'headers', 'bodyType', 'body', 'opCodes', 'successPath', 'successValues', 'failedValues', 'refPath', 'opMap', 'opPath', 'circlePath', 'listPath', 'amountKey', 'validityKey', 'dataKey', 'descKey', 'catKey'];
-const pub = (id, d, st) => { const { apiKey, ...r } = d; return { id, ...r, hasKey: !!apiKey, keyTail: apiKey ? apiKey.slice(-4) : '', active: [st.rechargeProvider, st.smsProvider, st.lookupProvider, st.plansProvider].includes(id) }; };
+const FIELDS = ['type', 'name', 'method', 'url', 'headers', 'bodyType', 'body', 'opCodes', 'successPath', 'successValues', 'failedValues', 'refPath', 'opMap', 'opPath', 'circlePath', 'listPath', 'amountKey', 'validityKey', 'dataKey', 'descKey', 'catKey', 'amountPath', 'namePath', 'dueDatePath'];
+const pub = (id, d, st) => { const { apiKey, ...r } = d; return { id, ...r, hasKey: !!apiKey, keyTail: apiKey ? apiKey.slice(-4) : '', active: [st.rechargeProvider, st.smsProvider, st.lookupProvider, st.plansProvider, st.billfetchProvider].includes(id) }; };
 app.get('/admin/providers', auth, adminOnly, async (req, res) => {
   const st = (await db.doc('config/settings').get()).data() || {};
   const q = await db.collection('providers').get();
@@ -284,7 +292,7 @@ app.post('/admin/providers', auth, adminOnly, async (req, res) => {
   const b = req.body || {};
   const d = {};
   FIELDS.forEach((k) => { d[k] = String(b[k] == null ? '' : b[k]).slice(0, 3000); });
-  if (!['recharge', 'sms', 'lookup', 'plans'].includes(d.type)) return fail(res, 400, 'Type recharge, sms, lookup ya plans hona chahiye');
+  if (!['recharge', 'sms', 'lookup', 'plans', 'billfetch'].includes(d.type)) return fail(res, 400, 'Type recharge, sms, lookup, plans ya billfetch hona chahiye');
   if (!d.name) return fail(res, 400, 'Naam daalein');
   try { await safeUrl(d.url.replace(/\{\{\w+\}\}/g, 'x')); } catch (e) { return fail(res, 400, e.message); }
   const ref = b.id ? db.doc('providers/' + b.id) : db.collection('providers').doc();
@@ -302,6 +310,7 @@ app.delete('/admin/providers/:id', auth, adminOnly, async (req, res) => {
   if (st.smsProvider === req.params.id) up.smsProvider = null;
   if (st.lookupProvider === req.params.id) up.lookupProvider = null;
   if (st.plansProvider === req.params.id) up.plansProvider = null;
+  if (st.billfetchProvider === req.params.id) up.billfetchProvider = null;
   if (Object.keys(up).length) await db.doc('config/settings').set(up, { merge: true });
   ok(res);
 });
@@ -497,14 +506,21 @@ app.post('/admin/providers/:id/test', auth, adminOnly, async (req, res) => {
   if (!s.exists) return fail(res, 404, 'Provider nahi mila');
   const p = s.data();
   const number = String((req.body || {}).number || '');
-  if (!/^[6-9]\d{9}$/.test(number)) return fail(res, 400, 'Sahi number daalein');
+  if (p.type === 'billfetch' ? number.length < 3 || number.length > 40 : !/^[6-9]\d{9}$/.test(number)) return fail(res, 400, 'Sahi number daalein');
   const ops = Object.keys(((await db.doc('config/margins').get()).data() || {}).OPS || {});
   if (p.type === 'lookup') return ok(res, { type: 'lookup', ...(await runLookup(p, number, ops)) });
   if (p.type === 'plans') {
     const plans = await runPlans(p, String((req.body || {}).operator || ops[0] || ''), String((req.body || {}).circle || ''), number);
     return ok(res, { type: 'plans', count: plans.length, sample: plans.slice(0, 5) });
   }
-  fail(res, 400, 'Sirf lookup ya plans API test hoti hai');
+  if (p.type === 'billfetch') {
+    const b = req.body || {};
+    const codes = parseCodes(p.opCodes);
+    const resp = await callProvider(p, { service: String(b.service || ''), biller: String(b.biller || ''), opcode: codes[b.biller] || String(b.biller || ''), number, apikey: p.apiKey || '' }, 50000);
+    if (!resp.json) throw new Error('Jawab JSON nahi tha: ' + resp.text.slice(0, 150));
+    return ok(res, { type: 'billfetch', amount: getPath(resp.json, p.amountPath), name: getPath(resp.json, p.namePath), dueDate: getPath(resp.json, p.dueDatePath), raw: resp.text.slice(0, 300) });
+  }
+  fail(res, 400, 'Sirf lookup, plans ya billfetch API test hoti hai');
 });
 
 /* ---------- legal pages (public) + account deletion ---------- */
@@ -565,6 +581,61 @@ app.post('/me/delete', auth, async (req, res) => {
   await db.doc('users/' + phone).delete();
   await db.doc('otps/' + phone).delete().catch(() => {});
   ok(res);
+});
+
+/* ---------- services: FASTag, bills, gift vouchers (admin controlled) ---------- */
+const mk = (key, label, icon, group, idLabel, names) => ({ key, label, icon, group, idLabel, names });
+const GIFTS = ['Flipkart', 'Amazon', 'Myntra', 'Swiggy', 'Zomato', 'Uber', 'Blinkit'];
+const SVC_DEFAULTS = [
+  mk('FASTag', 'FASTag Recharge', '🚗', 'recharge', 'Vehicle number / Tag ID', ['ICICI Bank FASTag', 'HDFC Bank FASTag', 'Axis Bank FASTag', 'SBI FASTag', 'IDFC FIRST Bank FASTag', 'Airtel Payments Bank FASTag']),
+  mk('GooglePlay', 'Google Play Voucher', '▶️', 'recharge', 'Mobile number / Email', ['Google Play Gift Code']),
+  mk('Postpaid', 'Postpaid', '📲', 'bills', 'Mobile number', ['Jio Postpaid', 'Airtel Postpaid', 'Vi Postpaid', 'BSNL Postpaid']),
+  mk('Electricity', 'Electricity', '💡', 'bills', 'Consumer number', ['BSES Rajdhani', 'BSES Yamuna', 'Tata Power', 'MSEDCL', 'UPPCL', 'BESCOM', 'TNEB', 'WBSEDCL']),
+  mk('EMI', 'EMI', '🗓️', 'bills', 'Loan account number', ['Bajaj Finance', 'HDFC Bank', 'TVS Credit', 'Hero FinCorp']),
+  mk('Insurance', 'Insurance', '🛡️', 'bills', 'Policy number', ['LIC', 'HDFC Life', 'SBI Life', 'ICICI Prudential']),
+  mk('Broadband', 'Broadband', '🛜', 'bills', 'Account / phone number', ['Airtel Broadband', 'Jio Fiber', 'ACT Fibernet', 'BSNL Broadband']),
+  mk('LPG', 'LPG Booking', '🛢️', 'bills', 'Registered mobile / LPG ID', ['Indane', 'HP Gas', 'Bharat Gas']),
+  mk('Water', 'Water', '💧', 'bills', 'Consumer number', ['Delhi Jal Board', 'BWSSB', 'MCGM Water']),
+  ...GIFTS.map((g) => mk(g, g, '🎁', 'gift', 'Mobile number / Email', [g + ' Voucher'])),
+];
+async function getServices() {
+  const s = await db.doc('config/services').get();
+  const o = (s.exists ? s.data().over : null) || {};
+  return SVC_DEFAULTS.map((d) => {
+    const v = o[d.key] || {};
+    return { key: d.key, label: d.label, icon: d.icon, group: d.group, idLabel: v.idLabel || d.idLabel, on: v.on === undefined ? true : !!v.on, billers: Array.isArray(v.billers) ? v.billers : d.names.map((n) => ({ name: n, margin: 0 })) };
+  });
+}
+app.get('/services', auth, async (req, res) => ok(res, { items: await getServices() }));
+app.put('/admin/services', auth, adminOnly, async (req, res) => {
+  const items = (req.body || {}).items || {};
+  const cur = ((await db.doc('config/services').get()).data() || {}).over || {};
+  for (const d of SVC_DEFAULTS) {
+    const v = items[d.key];
+    if (!v || typeof v !== 'object') continue;
+    const o = cur[d.key] || {};
+    if (v.on !== undefined) o.on = !!v.on;
+    if (v.idLabel !== undefined) o.idLabel = String(v.idLabel).slice(0, 60);
+    if (Array.isArray(v.billers)) o.billers = v.billers.slice(0, 100).map((b) => ({ name: String(b.name || '').slice(0, 60), margin: Math.min(50, Math.max(0, +b.margin || 0)) })).filter((b) => b.name);
+    cur[d.key] = o;
+  }
+  await db.doc('config/services').set({ over: cur, t: Date.now() });
+  ok(res);
+});
+app.post('/bill-fetch', auth, async (req, res) => {
+  const { service, biller, number } = req.body || {};
+  const svc = (await getServices()).find((x) => x.key === service && x.on);
+  if (!svc || !svc.billers.some((b) => b.name === biller)) return fail(res, 400, 'Service ya provider sahi nahi hai');
+  const id = String(number || '');
+  if (id.length < 3 || id.length > 40) return fail(res, 400, 'Sahi number daalein');
+  const p = await activeProvider('billfetch');
+  if (!p) return ok(res, { manual: true });
+  const codes = parseCodes(p.opCodes);
+  const resp = await callProvider(p, { service, biller, opcode: codes[biller] || biller, number: id, apikey: p.apiKey || '' }, 50000);
+  if (!resp.json) return fail(res, 502, 'Bill API ka jawab samajh nahi aaya');
+  const amount = +String(getPath(resp.json, p.amountPath)).replace(/[^\d.]/g, '');
+  if (!(amount > 0 && amount <= 1000000)) return fail(res, 404, 'Bill nahi mila ya koi due nahi hai');
+  ok(res, { amount, name: str200(getPath(resp.json, p.namePath)), dueDate: str200(getPath(resp.json, p.dueDatePath)) });
 });
 
 /* ---------- realtime: Server-Sent Events (pushes "change" when data changes) ---------- */
