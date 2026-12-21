@@ -126,9 +126,10 @@ const otpLimit = rateLimit({ windowMs: 10 * 60 * 1000, max: 5 });
 app.post('/auth/send-otp', otpLimit, async (req, res) => {
   const { phone } = req.body;
   if (!/^[6-9]\d{9}$/.test(phone || '')) return fail(res, 400, 'Invalid number');
-  const code = String(crypto.randomInt(100000, 1000000));
+  const isTest = !!(process.env.TEST_PHONE && process.env.TEST_OTP && phone === process.env.TEST_PHONE);
+  const code = isTest ? String(process.env.TEST_OTP) : String(crypto.randomInt(100000, 1000000));
   await db.doc('otps/' + phone).set({ hash: sha(code), exp: Date.now() + 5 * 60 * 1000, tries: 0 });
-  await sendSms(phone, `Your RechFast OTP is ${code}. Valid for 5 minutes.`);
+  if (!isTest) await sendSms(phone, `Your RechFast OTP is ${code}. Valid for 5 minutes.`);
   ok(res);
 });
 app.post('/auth/verify-otp', otpLimit, async (req, res) => {
@@ -504,6 +505,66 @@ app.post('/admin/providers/:id/test', auth, adminOnly, async (req, res) => {
     return ok(res, { type: 'plans', count: plans.length, sample: plans.slice(0, 5) });
   }
   fail(res, 400, 'Sirf lookup ya plans API test hoti hai');
+});
+
+/* ---------- legal pages (public) + account deletion ---------- */
+const BIZ = () => ({
+  name: process.env.BIZ_NAME || 'RechFast',
+  email: process.env.SUPPORT_EMAIL || 'support@example.com',
+  phone: process.env.SUPPORT_PHONE || '',
+  addr: process.env.BIZ_ADDRESS || '',
+  date: process.env.LEGAL_DATE || 'December 2026',
+  hours: process.env.REFUND_HOURS || '24',
+});
+const eh = (x) => String(x).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+function legalDoc(k) {
+  const b = BIZ(), n = eh(b.name), mail = eh(b.email);
+  const contact = `<p>Email: ${mail}${b.phone ? '<br>Phone: ' + eh(b.phone) : ''}${b.addr ? '<br>Address: ' + eh(b.addr) : ''}</p>`;
+  const docs = {
+    about: ['About Us', `<p>${n} is a mobile app for prepaid mobile recharge and DTH recharge. Retailers and customers can check available plans, recharge from their wallet and track every recharge in the app.</p><h4>Contact</h4>${contact}`],
+    support: ['Help & Support', `<p>For any recharge, wallet or account issue, contact us with your registered mobile number and the transaction details.</p>${contact}`],
+    privacy: ['Privacy Policy', `<p>Last updated: ${eh(b.date)}</p><p>This policy explains what information ${n} ("we", "us") collects, why, and your choices.</p>
+<h4>Information we collect</h4><ul><li>Mobile number and name you give when you register or log in.</li><li>Wallet and transaction records: deposit requests (amount and UTR/reference), recharges (number, operator, plan, amount, status).</li><li>Technical data such as IP address and app logs, used for security and troubleshooting.</li></ul>
+<h4>How we use it</h4><ul><li>To create your account, verify you with a one-time password (OTP) and provide recharge services.</li><li>To process, track and refund transactions and to answer support requests.</li><li>To prevent fraud and misuse, and to follow the law.</li></ul>
+<h4>Who we share it with</h4><p>We do not sell your data. We share only what is needed with service providers that help us run the app: SMS gateway (to send OTP), recharge/bill-payment service providers and telecom or DTH operators (the number being recharged, operator and amount), cloud database and hosting providers, and authorities when the law requires.</p>
+<h4>Retention and deletion</h4><p>We keep your account data while your account is active. You can delete your account inside the app (Settings > Delete Account) or on our delete-account page. After deletion we remove your profile and login, but may keep transaction records for the period required by accounting, tax and other laws.</p>
+<h4>Security</h4><p>Data is sent over HTTPS and stored with access controls. No system is perfectly secure, so please protect your phone and never share your OTP.</p>
+<h4>Children</h4><p>The app is not meant for anyone under 18.</p>
+<h4>Your rights and contact</h4><p>You can ask us to access, correct or delete your data.</p>${contact}`],
+    terms: ['Terms & Conditions', `<p>Last updated: ${eh(b.date)}</p><p>By using ${n} you agree to these terms.</p>
+<h4>Account</h4><p>You must be 18 or older and give correct information. You log in with an OTP sent to your mobile number and are responsible for activity on your account.</p>
+<h4>Wallet</h4><p>You add money to your wallet by paying to the payment details shown in the app and submitting the amount and transaction reference. Balance is credited after we verify the payment. Wallet balance earns no interest.</p>
+<h4>Recharges</h4><p>Check the mobile number, operator and plan before you confirm. A recharge done to a wrong number cannot be reversed. Recharge completion depends on the operator and our service providers and may take time.</p>
+<h4>Failed or pending recharges</h4><p>If a recharge fails, the amount is returned to your wallet. See the Refund Policy.</p>
+<h4>Not allowed</h4><p>Fraud, false payment details, abuse of the service, or any unlawful use. We may block accounts that do this.</p>
+<h4>Liability</h4><p>The service is provided as available. To the extent allowed by law we are not liable for delays or failures caused by telecom operators, service providers or network problems, or for indirect losses.</p>
+<h4>Changes and law</h4><p>We may update these terms and the app. These terms are governed by the laws of India.</p><h4>Contact</h4>${contact}`],
+    refund: ['Refund Policy', `<p>Last updated: ${eh(b.date)}</p>
+<h4>Failed recharges</h4><p>If a recharge fails, the full amount is credited back to your wallet.</p>
+<h4>Pending recharges</h4><p>If a recharge stays pending, we check it with the operator or provider and either complete it or refund the amount to your wallet, usually within ${eh(b.hours)} hours.</p>
+<h4>Not refundable</h4><ul><li>A successful recharge done to a wrong number or operator chosen by the user.</li><li>Plan benefits that differ from what the operator provides.</li></ul>
+<h4>Wallet deposits</h4><p>If your payment was made but not credited, send the amount, date and transaction reference (UTR) to support.</p>
+<h4>Contact</h4>${contact}`],
+    delete: ['Delete your account', `<p>You can delete your ${n} account and data in two ways.</p><h4>In the app</h4><p>Open Settings, tap <b>Delete Account</b> and confirm. Your wallet balance must be zero and no recharge should be pending.</p><h4>By request</h4><p>Email ${mail} from your registered mobile number details (number and name) and ask for deletion. We will respond within a reasonable time.</p><h4>What is deleted</h4><p>Your profile (name, mobile number) and login. Transaction records may be kept for the period required by accounting, tax and other laws.</p>`],
+  };
+  return docs[k];
+}
+app.get('/legal/:page', (req, res) => { const d = legalDoc(req.params.page); if (!d) return fail(res, 404, 'Not found'); ok(res, { title: d[0], html: d[1] }); });
+const pageHtml = (title, body) => `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${eh(title)}</title><style>body{font-family:system-ui,sans-serif;max-width:720px;margin:0 auto;padding:20px;line-height:1.6;color:#1d1b2e}h1{color:#5e259e}h4{margin:20px 0 4px}</style></head><body><h1>${eh(title)}</h1>${body}</body></html>`;
+[['privacy', 'privacy'], ['terms', 'terms'], ['refund', 'refund'], ['about', 'about'], ['delete-account', 'delete']].forEach(([path, key]) => {
+  app.get('/' + path, (req, res) => { const d = legalDoc(key); res.type('html').send(pageHtml(d[0], d[1])); });
+});
+app.post('/me/delete', auth, async (req, res) => {
+  const phone = req.user.phone;
+  if (ADMINS.includes(phone)) return fail(res, 403, 'Admin account yahan se delete nahi hota');
+  const [u, t, r, d] = await Promise.all([db.doc('users/' + phone).get(), db.collection('txns').where('phone', '==', phone).limit(500).get(), db.collection('users').where('distributor', '==', phone).limit(1).get(), db.doc('distributors/' + phone).get()]);
+  if (!u.exists) return ok(res);
+  if ((u.data().bal || 0) > 0.009) return fail(res, 400, 'Delete se pehle wallet balance ₹0 hona chahiye. Support se sampark karein.');
+  if (t.docs.some((x) => ['pending', 'processing'].includes(x.data().status))) return fail(res, 400, 'Recharge pending hai, uske baad delete karein');
+  if (!r.empty || d.exists) return fail(res, 400, 'Distributor account delete karne ke liye support se sampark karein');
+  await db.doc('users/' + phone).delete();
+  await db.doc('otps/' + phone).delete().catch(() => {});
+  ok(res);
 });
 
 /* ---------- realtime: Server-Sent Events (pushes "change" when data changes) ---------- */
