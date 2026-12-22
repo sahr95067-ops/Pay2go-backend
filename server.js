@@ -94,7 +94,8 @@ async function activeProvider(kind) {
 async function sendSms(phone, text) {
   const p = await activeProvider('sms');
   if (!p) { console.log('[DEV SMS]', phone, text); return; }
-  const resp = await callProvider(p, { phone, message: text, apikey: p.apiKey || '' });
+  const otp = (String(text).match(/\b\d{6}\b/) || [''])[0];
+  const resp = await callProvider(p, { phone, phone91: '91' + phone, message: text, otp, apikey: p.apiKey || '' });
   if (p.successValues && interpret(p, resp).status !== 'success') throw new Error('SMS gateway ne reject kiya');
 }
 async function settleOrder(id, result, ref = '') {
@@ -337,7 +338,7 @@ app.post('/admin/providers/:id/test-sms', auth, adminOnly, async (req, res) => {
   const p = s.data();
   const phone = String((req.body || {}).phone || '');
   if (!/^[6-9]\d{9}$/.test(phone)) return fail(res, 400, 'Sahi number daalein');
-  const resp = await callProvider(p, { phone, message: 'RechFast test message', apikey: p.apiKey || '' });
+  const resp = await callProvider(p, { phone, phone91: '91' + phone, message: 'RechFast test message 123456', otp: '123456', apikey: p.apiKey || '' });
   ok(res, { status: interpret(p, resp).status, httpOk: resp.httpOk, response: resp.text.slice(0, 300) });
 });
 
@@ -542,7 +543,7 @@ function legalDoc(k) {
     privacy: ['Privacy Policy', `<p>Last updated: ${eh(b.date)}</p><p>This policy explains what information ${n} ("we", "us") collects, why, and your choices.</p>
 <h4>Information we collect</h4><ul><li>Mobile number and name you give when you register or log in.</li><li>Wallet and transaction records: deposit requests (amount and UTR/reference), recharges (number, operator, plan, amount, status).</li><li>Technical data such as IP address and app logs, used for security and troubleshooting.</li></ul>
 <h4>How we use it</h4><ul><li>To create your account, verify you with a one-time password (OTP) and provide recharge services.</li><li>To process, track and refund transactions and to answer support requests.</li><li>To prevent fraud and misuse, and to follow the law.</li></ul>
-<h4>Who we share it with</h4><p>We do not sell your data. We share only what is needed with service providers that help us run the app: SMS gateway (to send OTP), recharge/bill-payment service providers and telecom or DTH operators (the number being recharged, operator and amount), cloud database and hosting providers, and authorities when the law requires.</p>
+<h4>Who we share it with</h4><p>We do not sell your data. We share only what is needed with service providers that help us run the app: SMS or WhatsApp messaging provider (to send your login OTP), recharge/bill-payment service providers and telecom or DTH operators (the number being recharged, operator and amount), cloud database and hosting providers, and authorities when the law requires.</p>
 <h4>Retention and deletion</h4><p>We keep your account data while your account is active. You can delete your account inside the app (Settings > Delete Account) or on our delete-account page. After deletion we remove your profile and login, but may keep transaction records for the period required by accounting, tax and other laws.</p>
 <h4>Security</h4><p>Data is sent over HTTPS and stored with access controls. No system is perfectly secure, so please protect your phone and never share your OTP.</p>
 <h4>Children</h4><p>The app is not meant for anyone under 18.</p>
