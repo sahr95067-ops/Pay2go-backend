@@ -586,6 +586,16 @@ async function runPlans(p, operator, circle, number) {
 }
 const planCache = new Map();
 const planLimit = rateLimit({ windowMs: 60 * 1000, max: 30 });
+const lookupCache = new Map(), inflight = new Map();
+const once = (k, fn) => { if (inflight.has(k)) return inflight.get(k); const pr = fn().finally(() => inflight.delete(k)); inflight.set(k, pr); return pr; };
+// Plans: fresh for 30 min, stale copy is served instantly (up to 7 days) while a background refresh runs.
+async function getPlans(pp, operator, circle, number) {
+  const key = pp.id + '|' + operator + '|' + circle, c = planCache.get(key), age = c ? Date.now() - c.t : Infinity;
+  const fetchNew = () => once(key, async () => { const plans = await runPlans(pp, operator, circle, number); if (planCache.size > 500) planCache.clear(); planCache.set(key, { t: Date.now(), plans }); return plans; });
+  if (c && age < 30 * 60 * 1000) return c.plans;
+  if (c && age < 7 * 24 * 3600 * 1000) { fetchNew().catch((e) => console.error('plans refresh failed:', e.message)); return c.plans; }
+  return fetchNew();
+}
 app.post('/plan-lookup', auth, planLimit, async (req, res) => {
   const number = String((req.body || {}).number || '');
   if (!/^[6-9]\d{9}$/.test(number)) return fail(res, 400, 'Sahi 10 digit number daalein');
@@ -594,18 +604,17 @@ app.post('/plan-lookup', auth, planLimit, async (req, res) => {
   let circle = '', lookedUp = false;
   const lp = await activeProvider('lookup');
   if (lp && !operator) {
-    try { ({ operator, circle } = await runLookup(lp, number, ops)); lookedUp = true; } catch (e) { console.error('lookup failed:', e.message); operator = ''; }
+    const lc = lookupCache.get(number);
+    if (lc && Date.now() - lc.t < 30 * 24 * 3600 * 1000) { ({ operator, circle } = lc); lookedUp = true; }
+    else {
+      try { const r = await once('lk' + number, () => runLookup(lp, number, ops)); ({ operator, circle } = r); lookedUp = true; if (lookupCache.size > 5000) lookupCache.clear(); lookupCache.set(number, { t: Date.now(), operator, circle }); } catch (e) { console.error('lookup failed:', e.message); operator = ''; }
+    }
   }
   if (!operator || !ops.includes(operator)) return fail(res, 400, 'Operator pata nahi chala, operator chunein');
   let plans = null, source = 'manual';
   const pp = await activeProvider('plans');
   if (pp) {
-    const key = pp.id + '|' + operator + '|' + circle;
-    const c = planCache.get(key);
-    if (c && Date.now() - c.t < 10 * 60 * 1000) plans = c.plans;
-    else {
-      try { plans = await runPlans(pp, operator, circle, number); if (planCache.size > 500) planCache.clear(); planCache.set(key, { t: Date.now(), plans }); } catch (e) { console.error('plans failed:', e.message); }
-    }
+    try { plans = await getPlans(pp, operator, circle, number); } catch (e) { console.error('plans failed:', e.message); }
     if (plans && plans.length) source = 'api'; else plans = null;
   }
   if (!plans) { const s = await db.doc('config/plans').get(); plans = ((s.exists ? s.data().items : {}) || {})[operator] || []; }
