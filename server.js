@@ -111,6 +111,38 @@ async function settleOrder(id, result, ref = '') {
   });
 }
 
+/* ---------- Provider status check (pending orders) ---------- */
+// Status URL: set p.statusUrl (template with {{orderId}} {{apikey}}), or it is derived automatically for A1Topup.
+function statusUrlFor(p) {
+  if (p.statusUrl) return p.statusUrl;
+  const m = String(p.url || '').match(/^(https:\/\/business\.a1topup\.com)\/(recharge|sandbox)\/api/i);
+  return m ? m[1] + '/' + m[2].toLowerCase() + '/status?token={{apikey}}&orderid={{orderId}}&format=json' : '';
+}
+// Never trusts a callback: it re-asks the provider for the real status, then settles only on an explicit success/failed.
+async function verifyOrder(id) {
+  const snap = await db.doc('txns/' + id).get();
+  const o = snap.data();
+  if (!o || !o.prov || !['pending', 'processing'].includes(o.status)) return 'skip';
+  const ps = await db.doc('providers/' + o.prov).get();
+  if (!ps.exists) return 'skip';
+  const p = ps.data();
+  const url = statusUrlFor(p);
+  if (!url) return 'skip';
+  const resp = await callProvider({ ...p, method: 'GET', url, headers: p.headers }, { orderId: id, apikey: p.apiKey || '' });
+  const r = interpret(p, resp);
+  if (r.status === 'success' || r.status === 'failed') { await settleOrder(id, r.status, r.ref); return r.status; }
+  return 'pending';
+}
+async function sweepPending() {
+  try {
+    const q = await db.collection('txns').where('status', '==', 'pending').get();
+    const now = Date.now();
+    const ids = q.docs.filter((d) => { const o = d.data(); return o.prov && now - o.t > 45000 && now - o.t < 3 * 864e5; }).slice(0, 20).map((d) => d.id);
+    for (const id of ids) { try { await verifyOrder(id); } catch (e) { console.error('verify', id, e.message); } }
+  } catch (e) { console.error('sweep', e.message); }
+}
+setInterval(sweepPending, 90 * 1000);
+
 /* ---------- auth middleware ---------- */
 function auth(req, res, next) {
   try {
@@ -207,6 +239,7 @@ app.post('/recharge', auth, async (req, res) => {
   let status = 'pending', ref = '', note = 'Manual processing';
   const p = await activeProvider('recharge');
   if (p) {
+    await oref.update({ prov: p.id });
     try {
       const codes = parseCodes(p.opCodes);
       const resp = await callProvider(p, { kind, operator, opcode: codes[operator] || operator, number, amount, orderId: oref.id, apikey: p.apiKey || '' });
@@ -219,6 +252,14 @@ app.post('/recharge', auth, async (req, res) => {
   await oref.update({ note });
   if (status === 'failed') return fail(res, 502, 'Recharge failed, amount refunded');
   ok(res, { orderId: oref.id, status });
+});
+
+/* Provider callback (A1Topup etc.): GET /provider-callback?txid=<our orderId>&status=Success|Failure&opid=... */
+const cbLimit = rateLimit({ windowMs: 60 * 1000, max: 120 });
+app.get('/provider-callback', cbLimit, async (req, res) => {
+  const id = String(req.query.txid || req.query.orderid || '');
+  if (/^[A-Za-z0-9]{10,40}$/.test(id)) verifyOrder(id).catch((e) => console.error('callback verify', id, e.message));
+  res.status(200).send('OK');
 });
 
 /* ---------- admin ---------- */
@@ -282,7 +323,7 @@ app.post('/admin/orders/:id/:action', auth, adminOnly, async (req, res) => {
   try { await settleOrder(req.params.id, r, String((req.body || {}).ref || 'manual')); ok(res); } catch (e) { fail(res, 400, e.message); }
 });
 /* ---------- API providers: add / replace / remove ---------- */
-const FIELDS = ['type', 'name', 'method', 'url', 'headers', 'bodyType', 'body', 'opCodes', 'successPath', 'successValues', 'failedValues', 'refPath', 'opMap', 'opPath', 'circlePath', 'listPath', 'amountKey', 'validityKey', 'dataKey', 'descKey', 'catKey', 'amountPath', 'namePath', 'dueDatePath'];
+const FIELDS = ['type', 'name', 'method', 'url', 'statusUrl', 'headers', 'bodyType', 'body', 'opCodes', 'successPath', 'successValues', 'failedValues', 'refPath', 'opMap', 'opPath', 'circlePath', 'listPath', 'amountKey', 'validityKey', 'dataKey', 'descKey', 'catKey', 'amountPath', 'namePath', 'dueDatePath'];
 const pub = (id, d, st) => { const { apiKey, ...r } = d; return { id, ...r, hasKey: !!apiKey, keyTail: apiKey ? apiKey.slice(-4) : '', active: [st.rechargeProvider, st.smsProvider, st.lookupProvider, st.plansProvider, st.billfetchProvider].includes(id) }; };
 app.get('/admin/providers', auth, adminOnly, async (req, res) => {
   const st = (await db.doc('config/settings').get()).data() || {};
