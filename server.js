@@ -105,9 +105,9 @@ async function settleOrder(id, result, ref = '') {
     if (!o || !['pending', 'processing'].includes(o.status)) throw new Error('Order pehle hi settle ho chuka hai');
     const uref = db.doc('users/' + o.phone);
     if (result === 'success') t.update(uref, { bal: FV.increment(o.profit), sale: FV.increment(o.amt), profit: FV.increment(o.profit) });
-    else t.update(uref, { bal: FV.increment(o.amt) });
+    else t.update(uref, { bal: FV.increment(o.amt), lastSigT: 0 });
     if (result === 'success' && o.dist && o.distComm > 0) t.update(db.doc('users/' + o.dist), { bal: FV.increment(o.distComm), commEarned: FV.increment(o.distComm) });
-    t.update(oref, { status: result, ref, settledAt: Date.now() });
+    t.update(oref, { status: result, ref, settledAt: Date.now(), ...(o.provName ? { note: 'Provider: ' + o.provName } : {}) });
   });
 }
 
@@ -186,7 +186,8 @@ app.post('/auth/verify-otp', otpLimit, async (req, res) => {
 app.get('/me', auth, async (req, res) => {
   const u = (await db.doc('users/' + req.user.phone).get()).data();
   const dd = await db.doc('distributors/' + req.user.phone).get();
-  ok(res, { user: u, isAdmin: ADMINS.includes(req.user.phone), isDist: dd.exists && !!dd.data().active });
+  const pn = await db.doc('pins/' + req.user.phone).get();
+  ok(res, { user: { ...u, hasPin: pn.exists }, isAdmin: ADMINS.includes(req.user.phone), isDist: dd.exists && !!dd.data().active });
 });
 app.get('/margins', auth, async (req, res) => {
   const s = await db.doc('config/margins').get();
@@ -206,6 +207,68 @@ app.post('/deposit-request', auth, async (req, res) => {
   ok(res);
 });
 
+/* ---------- Transaction PIN (4 digit): required for every recharge/payment ---------- */
+const PIN_RE = /^\d{4}$/;
+const pinHash = (phone, pin) => sha('pin:' + phone + ':' + pin);
+// Returns null when the PIN is right, otherwise an error object. 5 wrong tries lock the PIN for 15 minutes.
+async function checkPin(phone, pin) {
+  const ref = db.doc('pins/' + phone);
+  const s = await ref.get();
+  if (!s.exists) return { code: 403, msg: 'Pehle apna 4 digit PIN banayein', needPin: true };
+  const d = s.data(), now = Date.now();
+  if (d.lock && d.lock > now) return { code: 429, msg: `Bahut galat PIN. ${Math.ceil((d.lock - now) / 60000)} minute baad try karein ya PIN reset karein`, pinErr: true };
+  if (!PIN_RE.test(String(pin || ''))) return { code: 400, msg: '4 digit PIN daalein', pinErr: true };
+  if (d.hash !== pinHash(phone, String(pin))) {
+    const f = (d.fails || 0) + 1;
+    if (f >= 5) { await ref.update({ fails: 0, lock: now + 15 * 60 * 1000 }); return { code: 429, msg: '5 baar galat PIN. 15 minute ke liye lock ho gaya', pinErr: true }; }
+    await ref.update({ fails: f });
+    return { code: 403, msg: `Galat PIN (${5 - f} try bache)`, pinErr: true };
+  }
+  if (d.fails) await ref.update({ fails: 0 });
+  return null;
+}
+const pinFail = (res, r) => res.status(r.code).json({ ok: false, error: r.msg, pinErr: !!r.pinErr, needPin: !!r.needPin });
+const pinLimit = rateLimit({ windowMs: 10 * 60 * 1000, max: 30 });
+const pinOtpLimit = rateLimit({ windowMs: 10 * 60 * 1000, max: 6 });
+app.post('/pin/set', auth, pinLimit, async (req, res) => {
+  const pin = String((req.body || {}).pin || '');
+  if (!PIN_RE.test(pin)) return fail(res, 400, '4 digit PIN daalein');
+  const ref = db.doc('pins/' + req.user.phone);
+  if ((await ref.get()).exists) return fail(res, 400, 'PIN pehle se set hai. Change PIN use karein');
+  await ref.set({ hash: pinHash(req.user.phone, pin), fails: 0, lock: 0, t: Date.now() });
+  ok(res);
+});
+app.post('/pin/change', auth, pinLimit, async (req, res) => {
+  const { oldPin, pin } = req.body || {};
+  if (!PIN_RE.test(String(pin || ''))) return fail(res, 400, 'Naya 4 digit PIN daalein');
+  const r = await checkPin(req.user.phone, oldPin);
+  if (r) return pinFail(res, r);
+  await db.doc('pins/' + req.user.phone).set({ hash: pinHash(req.user.phone, String(pin)), fails: 0, lock: 0, t: Date.now() });
+  ok(res);
+});
+// Forgot PIN: OTP goes to the account's own mobile number.
+app.post('/pin/forgot', auth, pinOtpLimit, async (req, res) => {
+  const phone = req.user.phone;
+  const isTest = !!(process.env.TEST_PHONE && process.env.TEST_OTP && phone === process.env.TEST_PHONE);
+  const code = isTest ? String(process.env.TEST_OTP) : String(crypto.randomInt(100000, 1000000));
+  await db.doc('otps/pin_' + phone).set({ hash: sha(code), exp: Date.now() + 5 * 60 * 1000, tries: 0 });
+  if (!isTest) { try { await sendSms(phone, `Your RechFast PIN reset OTP is ${code}. Valid for 5 minutes. Do not share it.`); } catch (e) { return fail(res, 502, 'OTP nahi bhej paye, thodi der baad try karein'); } }
+  ok(res);
+});
+app.post('/pin/reset', auth, pinOtpLimit, async (req, res) => {
+  const { otp, pin } = req.body || {};
+  if (!PIN_RE.test(String(pin || ''))) return fail(res, 400, 'Naya 4 digit PIN daalein');
+  const ref = db.doc('otps/pin_' + req.user.phone);
+  const s = await ref.get();
+  if (!s.exists) return fail(res, 400, 'Pehle OTP mangwayein');
+  const o = s.data();
+  if (Date.now() > o.exp || o.tries >= 5) return fail(res, 400, 'OTP expire ho gaya, dobara mangwayein');
+  if (o.hash !== sha(String(otp || ''))) { await ref.update({ tries: FV.increment(1) }); return fail(res, 400, 'Galat OTP'); }
+  await ref.delete();
+  await db.doc('pins/' + req.user.phone).set({ hash: pinHash(req.user.phone, String(pin)), fails: 0, lock: 0, t: Date.now() });
+  ok(res);
+});
+
 /* ---------- recharge: wallet debit is atomic; provider result settles it ---------- */
 app.post('/recharge', auth, async (req, res) => {
   const { kind, operator, number, amount } = req.body;
@@ -221,6 +284,8 @@ app.post('/recharge', auth, async (req, res) => {
     rate = b ? +b.margin || 0 : undefined;
   }
   if (rate === undefined) return fail(res, 400, 'Operator not supported');
+  const pr = await checkPin(req.user.phone, req.body.pin);
+  if (pr) return pinFail(res, pr);
   const profit = +((amount * rate) / 100).toFixed(2);
   const uref = db.doc('users/' + req.user.phone);
   const oref = db.collection('txns').doc();
@@ -231,7 +296,9 @@ app.post('/recharge', auth, async (req, res) => {
       if (u.bal < amount) throw new Error('Insufficient balance');
       let dp = null, dc = 0;
       if (u.distributor) { const dd = (await t.get(db.doc('distributors/' + u.distributor))).data(); if (dd && dd.active) { dp = u.distributor; dc = +((amount * (+dd.commission || 0)) / 100).toFixed(2); } }
-      t.update(uref, { bal: FV.increment(-amount) });
+      const sig = [kind, operator, number, amount].join('|'), nowT = Date.now();
+      if (u.lastSig === sig && nowT - (u.lastSigT || 0) < 60000) throw new Error('Ye recharge abhi hua hai. 1 minute baad dobara try karein');
+      t.update(uref, { bal: FV.increment(-amount), lastSig: sig, lastSigT: nowT });
       t.set(oref, { phone: req.user.phone, kind: 'Recharge', type: kind, desc: `${operator} · ${number}`, operator, number, amt: amount, profit, status: 'pending', note: 'Manual processing', dist: dp, distComm: dc, t: Date.now() });
     });
   } catch (e) { return fail(res, 400, e.message); }
@@ -239,7 +306,7 @@ app.post('/recharge', auth, async (req, res) => {
   let status = 'pending', ref = '', note = 'Manual processing';
   const p = await activeProvider('recharge');
   if (p) {
-    await oref.update({ prov: p.id });
+    await oref.update({ prov: p.id, provName: p.name || 'Provider' });
     try {
       const codes = parseCodes(p.opCodes);
       const resp = await callProvider(p, { kind, operator, opcode: codes[operator] || operator, number, amount, orderId: oref.id, apikey: p.apiKey || '' });
@@ -622,6 +689,8 @@ app.post('/me/delete', auth, async (req, res) => {
   if (!r.empty || d.exists) return fail(res, 400, 'Distributor account delete karne ke liye support se sampark karein');
   await db.doc('users/' + phone).delete();
   await db.doc('otps/' + phone).delete().catch(() => {});
+  await db.doc('pins/' + phone).delete().catch(() => {});
+  await db.doc('otps/pin_' + phone).delete().catch(() => {});
   ok(res);
 });
 
