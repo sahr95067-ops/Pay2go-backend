@@ -555,6 +555,7 @@ async function runLookup(p, number, ops) {
   const resp = await callProvider(p, { number, apikey: p.apiKey || '' });
   if (!resp.json) throw new Error('Lookup API ka jawab JSON nahi tha: ' + resp.text.slice(0, 150));
   const raw = String(getPath(resp.json, p.opPath) || '').trim();
+  if (!raw) throw new Error('Lookup ke jawab mein operator nahi mila. Jawab: ' + resp.text.slice(0, 200));
   const circle = String(getPath(resp.json, p.circlePath) || '').trim();
   const map = Object.fromEntries(Object.entries(parseCodes(p.opMap)).map(([k, v]) => [k.toLowerCase(), v]));
   const cand = map[raw.toLowerCase()] || raw;
